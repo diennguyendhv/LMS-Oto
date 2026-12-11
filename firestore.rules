@@ -1,0 +1,179 @@
+rules_version = '2';
+// LMS Công nghệ Ô tô — mặc định CHẶN, chỉ mở đúng phần cần.
+//  admins/{uid}                  mỗi giảng viên (quản trị) 1 tài liệu, id = UID. Chỉ thêm/xoá bằng Firebase Console.
+//  settings/public               giá, thời hạn gói, ngân hàng, thông tin trang chủ (ai cũng đọc)
+//  profiles/{uid}                hồ sơ sinh viên: status pending|approved|rejected|locked, expiresAt (hạn thuê bao)
+//  studentCodes/{MASV}           giữ chỗ mã sinh viên để không trùng
+//  courses/{id}                  học phần (metadata công khai khi published)
+//  courses/{id}/chapters/{id}    chương
+//  lessons/{id}                  bài; tệp PDF/ảnh cắt mảnh ở lessons/{id}/chunks/{ver-n} (gói Spark miễn phí, không cần Storage)
+//  progress/{uid}/items/{lesson} tiến độ
+//  orders/{OTOxxxxxxxx}          đơn thanh toán, id = nội dung chuyển khoản
+//  announcements/{id}            thông báo
+//  audit/{id}                    nhật ký thao tác của giảng viên (chỉ thêm, không sửa/xoá)
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signed()   { return request.auth != null; }
+    function me()       { return request.auth.uid; }
+    function isAdmin()  { return signed() && exists(/databases/$(db)/documents/admins/$(me())); }
+    function prof(u)    { return get(/databases/$(db)/documents/profiles/$(u)).data; }
+    function hasProf()  { return signed() && exists(/databases/$(db)/documents/profiles/$(me())); }
+    function verified() { return request.auth.token.email_verified == true; }
+    function approved() { return hasProf() && prof(me()).status == 'approved'; }
+    function settings() { return get(/databases/$(db)/documents/settings/public).data; }
+    // Chế độ miễn phí (giảng viên bật trong Cài đặt): đã duyệt + đã xác thực email là học được, không cần hạn.
+    function freeMode() { return settings().get('free', false) == true; }
+    function active()   { return approved() && verified() && (freeMode() || (prof(me()).expiresAt is timestamp && prof(me()).expiresAt > request.time)); }
+
+    function d()        { return request.resource.data; }
+    function changed()  { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function str(v, a, b) { return v is string && v.size() >= a && v.size() <= b; }
+    function code(v)    { return v is string && v.matches('^[A-Z0-9]{4,20}$'); }
+    function stampOrNull(v) { return v == null || v is timestamp; }
+
+    // ---------- Cấu hình
+    match /admins/{u} {
+      allow get: if signed() && me() == u;   // chỉ tự kiểm tra mình có phải giảng viên
+      allow list, write: if false;
+    }
+    match /settings/public {
+      allow read: if true;
+      allow write: if isAdmin()
+        && d().keys().hasOnly(['siteName', 'teacherName', 'school', 'intro', 'price', 'days', 'bankName', 'bankBin', 'bankAccount', 'bankHolder', 'contactPhone', 'contactEmail', 'free', 'updatedAt'])
+        && d().get('free', false) is bool
+        && d().price is int && d().price > 0 && d().price <= 100000000
+        && d().days is int && d().days >= 1 && d().days <= 3650
+        && str(d().siteName, 1, 120) && str(d().teacherName, 0, 120) && str(d().school, 0, 160) && str(d().intro, 0, 2000)
+        && str(d().bankName, 0, 60) && str(d().bankBin, 0, 6) && str(d().bankAccount, 0, 30) && str(d().bankHolder, 0, 80)
+        && str(d().contactPhone, 0, 30) && str(d().contactEmail, 0, 120)
+        && d().updatedAt == request.time;
+    }
+
+    // ---------- Hồ sơ sinh viên
+    function basicOk(x) {
+      return str(x.fullName, 2, 100) && str(x.className, 1, 40) && str(x.cohort, 1, 20) && str(x.phone, 9, 20);
+    }
+    match /profiles/{u} {
+      allow get: if signed() && (me() == u || isAdmin());
+      allow list: if isAdmin();
+      // Tự đăng ký: luôn bắt đầu ở trạng thái chờ duyệt, chưa có thuê bao, có đồng ý chính sách.
+      allow create: if signed() && me() == u
+        && d().keys().hasOnly(['fullName', 'studentCode', 'className', 'cohort', 'phone', 'email', 'status', 'expiresAt', 'emailVerified', 'consentVersion', 'consentAt', 'createdAt'])
+        && d().status == 'pending' && d().expiresAt == null && d().emailVerified == false
+        && d().email == request.auth.token.email
+        && basicOk(d()) && code(d().studentCode)
+        && str(d().consentVersion, 1, 20) && d().consentAt == request.time && d().createdAt == request.time
+        && getAfter(/databases/$(db)/documents/studentCodes/$(d().studentCode)).data.uid == u;
+      // Sinh viên sửa thông tin cơ bản; gửi lại hồ sơ khi bị từ chối; ghi nhận đã xác thực email.
+      allow update: if signed() && me() == u && resource.data.status != 'locked'
+        && changed().hasOnly(['fullName', 'className', 'cohort', 'phone', 'emailVerified', 'status'])
+        && basicOk(d())
+        && (!('emailVerified' in changed()) || (d().emailVerified == true && verified()))
+        && (!('status' in changed()) || (resource.data.status == 'rejected' && d().status == 'pending'))
+        && (!(('fullName' in changed()) || ('className' in changed()) || ('cohort' in changed())) || d().status in ['pending', 'rejected']);
+      // Giảng viên duyệt / từ chối / khoá / gia hạn.
+      allow update: if isAdmin()
+        && changed().hasOnly(['status', 'reviewNote', 'reviewedAt', 'expiresAt'])
+        && d().status in ['pending', 'approved', 'rejected', 'locked']
+        && stampOrNull(d().get('expiresAt', null))
+        && str(d().get('reviewNote', ''), 0, 500)
+        && (d().status != 'rejected' || str(d().get('reviewNote', ''), 3, 500));
+      allow delete: if false;
+    }
+    match /studentCodes/{c} {
+      allow get: if signed() && (resource.data.uid == me() || isAdmin());
+      allow create: if signed() && code(c) && d().keys().hasOnly(['uid']) && d().uid == me()
+        && getAfter(/databases/$(db)/documents/profiles/$(me())).data.studentCode == c;
+      allow update, delete: if false;
+    }
+
+    // ---------- Nội dung học
+    match /courses/{c} {
+      // Khách xem được tên/mô tả/số bài của học phần đã công bố (không lộ bài).
+      allow read: if resource.data.published == true || isAdmin();
+      allow write: if isAdmin()
+        && d().keys().hasOnly(['title', 'slug', 'description', 'order', 'published', 'lessonCount', 'updatedAt'])
+        && str(d().title, 1, 160) && d().slug is string && d().slug.matches('^[a-z0-9-]{2,80}$')
+        && str(d().description, 0, 1000) && d().order is int && d().published is bool
+        && d().lessonCount is int && d().lessonCount >= 0;
+
+      match /chapters/{ch} {
+        allow read: if (active() && resource.data.published == true) || isAdmin();
+        allow write: if isAdmin()
+          && d().keys().hasOnly(['title', 'order', 'published', 'updatedAt'])
+          && str(d().title, 1, 160) && d().order is int && d().published is bool;
+      }
+    }
+    match /lessons/{l} {
+      allow read: if (active() && resource.data.published == true) || isAdmin();
+      allow write: if isAdmin()
+        && d().keys().hasOnly(['courseId', 'chapterId', 'title', 'summary', 'order', 'published', 'minutes', 'file', 'updatedAt'])
+        && str(d().courseId, 1, 60) && str(d().chapterId, 1, 60) && str(d().title, 1, 200) && str(d().summary, 0, 1000)
+        && d().order is int && d().published is bool && d().minutes is int && d().minutes >= 0 && d().minutes <= 600
+        && (d().file == null || (d().file is map && d().file.keys().hasOnly(['ver', 'name', 'size', 'type', 'chunks'])
+            && d().file.ver is string && d().file.ver.matches('^[A-Za-z0-9]{8,24}$') && str(d().file.name, 1, 200)
+            && d().file.size is int && d().file.size > 0 && d().file.size <= 20971520
+            && d().file.type in ['application/pdf', 'image/png', 'image/jpeg', 'image/webp']
+            && d().file.chunks is int && d().file.chunks >= 1 && d().file.chunks <= 25));
+
+      // Mảnh tệp (~900 KB/mảnh). Quyền đọc giống bài học; không có đường link công khai.
+      match /chunks/{cid} {
+        allow read: if isAdmin() || (active() && get(/databases/$(db)/documents/lessons/$(l)).data.published == true);
+        allow create, update: if isAdmin() && cid.matches('^[A-Za-z0-9]{8,24}-[0-9]{1,2}$')
+          && d().keys().hasOnly(['data']) && d().data is bytes && d().data.size() <= 950000;
+        allow delete: if isAdmin();
+      }
+    }
+    match /progress/{u}/items/{l} {
+      // Hết hạn vẫn xem được tiến độ cũ, chỉ không ghi thêm.
+      allow read: if signed() && (me() == u || isAdmin());
+      allow write: if signed() && me() == u && active()
+        && d().keys().hasOnly(['done', 'courseId', 'title', 'updatedAt'])
+        && d().done is bool && str(d().courseId, 1, 60) && str(d().title, 0, 200) && d().updatedAt == request.time;
+    }
+
+    // ---------- Thanh toán (đối soát tay; webhook SePay cần Cloud Functions, làm ở giai đoạn sau)
+    match /orders/{o} {
+      allow get: if signed() && (resource.data.uid == me() || isAdmin());
+      allow list: if isAdmin() || (signed() && resource.data.uid == me());
+      // Sinh viên đã được duyệt + đã xác thực email tạo đơn; giá/thời hạn lấy từ cấu hình, không tin client.
+      allow create: if signed() && verified() && approved()
+        && o.matches('^OTO[A-HJ-NP-Z2-9]{8}$') && d().code == o
+        && d().keys().hasOnly(['uid', 'code', 'amount', 'days', 'status', 'createdAt', 'studentCode', 'fullName'])
+        && d().uid == me() && d().status == 'pending' && d().createdAt == request.time
+        && d().amount == settings().price && d().days == settings().days
+        && d().studentCode == prof(me()).studentCode && d().fullName == prof(me()).fullName;
+      // Sinh viên huỷ đơn đang chờ của mình.
+      allow update: if signed() && resource.data.uid == me() && resource.data.status == 'pending'
+        && changed().hasOnly(['status', 'closedAt']) && d().status == 'cancelled' && d().closedAt == request.time;
+      // Giảng viên xác nhận đã nhận tiền (chỉ từ trạng thái chờ → chống kích hoạt 2 lần) hoặc huỷ.
+      allow update: if isAdmin() && resource.data.status == 'pending'
+        && changed().hasOnly(['status', 'closedAt', 'amountReceived', 'txRef', 'reason', 'decidedBy', 'newExpiresAt'])
+        && d().closedAt == request.time && d().decidedBy == me() && str(d().reason, 3, 500)
+        && ((d().status == 'paid' && d().amountReceived is int && d().amountReceived >= resource.data.amount
+             && str(d().txRef, 0, 80) && d().newExpiresAt is timestamp
+             && getAfter(/databases/$(db)/documents/profiles/$(resource.data.uid)).data.expiresAt == d().newExpiresAt)
+            || d().status == 'cancelled');
+      allow delete: if false;
+    }
+
+    // ---------- Thông báo
+    match /announcements/{a} {
+      allow read: if isAdmin() || (approved() && resource.data.published == true);
+      allow write: if isAdmin()
+        && d().keys().hasOnly(['title', 'body', 'published', 'createdAt'])
+        && str(d().title, 1, 160) && str(d().body, 1, 4000) && d().published is bool;
+    }
+
+    // ---------- Nhật ký: chỉ giảng viên thêm, không sửa, không xoá
+    match /audit/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && d().keys().hasOnly(['actor', 'action', 'entity', 'entityId', 'summary', 'reason', 'at'])
+        && d().actor == me() && d().at == request.time
+        && str(d().action, 1, 40) && str(d().entity, 1, 40) && str(d().entityId, 1, 80)
+        && str(d().summary, 0, 500) && str(d().reason, 0, 500);
+      allow update, delete: if false;
+    }
+  }
+}
